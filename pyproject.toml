@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nfriskmodelling"
+version = "0.1.0"
+description = "Data analysis and normalizing-flow experiments for financial risk modelling."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Friedrich Zeddies" }]
+maintainers = [{ name = "Friedrich Zeddies" }]
+dependencies = [
+	"numpy>=1.26",
+	"pandas>=2.2",
+	"scipy>=1.13",
+	"matplotlib>=3.9",
+	"seaborn>=0.13",
+	"scikit-learn>=1.5",
+	"statsmodels>=0.14",
+	"openpyxl>=3.1",
+	"tqdm>=4.66",
+	"normflows>=1.7.3",
+]
+
+[project.optional-dependencies]
+notebooks = [
+	"jupyterlab>=4.3",
+	"ipykernel>=6.29",
+]
+flows = [
+	"torch>=2.3",
+	"normflows>=1.7",
+]
+viz = [
+	"plotly>=5.24",
+]
+dev = [
+	"pytest>=8.3",
+	"ruff>=0.6",
+	"mypy>=1.11",
+	"pre-commit>=3.8",
+]
+
+[project.urls]
+Homepage = "https://example.com/nfriskmodelling"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nfriskmodelling"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
