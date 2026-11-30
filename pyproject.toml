@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nfriskmodelling"
-version = "0.1.0"
+version = "0.2.0"
 description = "Data analysis and normalizing-flow experiments for financial risk modelling."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -41,6 +41,9 @@ dev = [
 	"mypy>=1.11",
 	"pre-commit>=3.8",
 ]
+
+[project.scripts]
+nfrisk-train = "nfriskmodelling.cli:main"
 
 [project.urls]
 Homepage = "https://example.com/nfriskmodelling"
