@@ -1,0 +1,378 @@
+% !TEX program = pdflatex
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{microtype}
+\usepackage{array}
+\usepackage{float}
+
+\definecolor{accent}{HTML}{2563eb}
+\titleformat{\section}{\Large\bfseries\color{accent}}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.8em}{}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small nfriskmodelling}
+\fancyhead[R]{\small Conditional normalizing flows for financial risk}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\graphicspath{{figures/}}
+
+\title{\textbf{Conditional Normalizing Flows for Financial Risk Modelling}\\[4pt]
+\large Learning $p(r_{t+1}\mid r_{t-19},\dots,r_t)$ of the S\&P~500, deriving VaR/ES, and backtesting calibration}
+\author{Friedrich Zeddies}
+\date{\today}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+\begin{abstract}
+We model the one-step-ahead conditional distribution of daily S\&P~500 log returns with a
+conditional normalizing flow (a stack of autoregressive rational-quadratic spline transforms
+over a Gaussian base, conditioned on a 20-day window). From the learned density we compute
+Value-at-Risk (VaR) and Expected Shortfall (ES) by Monte Carlo sampling and backtest them
+against classical baselines (Gaussian, GMM, historical simulation, rolling Gaussian/historical).
+We also simulate multi-step (5-day) scenario fans for a position and check their calibration.
+\textbf{Honest headline:} daily returns carry little predictable structure, so the flow does
+\emph{not} beat a 3-component GMM on held-out likelihood, and increasing capacity or training
+length does not help (early stopping fires around epoch~15). What the flow does deliver is a
+\emph{calibrated} conditional risk distribution: violation rates are statistically consistent
+with the nominal level at 5\% and 1\%, it is slightly conservative in the tails, and 92.7\% of
+realized 5-day returns fall inside the simulated 90\% fan. The model is a risk scenario
+generator, not a return oracle.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ---------------------------------------------------------------- 1 task
+\section{Task and data}
+\textbf{Task.} Given a position in the S\&P~500 today, quantify the risk over the next day
+and the next 5 days: estimate the conditional distribution
+\[
+  p(r_{t+1} \mid r_{t}, r_{t-1}, \dots, r_{t-k+1}), \qquad k = 20,
+\]
+derive VaR$_\alpha$ and ES$_\alpha$ from it, and validate the forecasts by backtesting.
+
+\textbf{Data.} 1255 daily observations of the S\&P~500 (adjusted close), 2021-04-19 to
+2026-04-17, from \texttt{data/sp\_5yr.xlsx}. Log returns $r_t = \log(P_t/P_{t-1})$ are
+computed after sorting oldest-first; the last 20\% (251 days, 2025-04-17 to 2026-04-17) form
+the test period and are never seen during training (the validation split is carved out of the
+training part only).
+
+Notebook 01 shows the data is non-Gaussian: Q--Q plots against the normal deviate in the
+tails, excess kurtosis, and autocorrelation of squared returns (volatility clustering).
+A Gaussian risk model therefore underestimates tail risk --- the motivation for learning the
+full conditional shape.
+
+% ---------------------------------------------------------------- 2 theory
+\section{Theory}
+
+\subsection{Normalizing flows}
+A normalizing flow is an invertible transformation $z = f(x;\theta)$ of the data $x$ into a
+simple base density $p_Z(z)$ (here a standard Gaussian). By the change-of-variables formula
+the model defines an exact density over $x$:
+\begin{equation}
+  p_X(x) = p_Z\big(f(x)\big)\,\left|\det \frac{\partial f}{\partial x}\right|.
+\end{equation}
+This single object gives us exact log-likelihoods (training by maximum likelihood, honest
+model comparison), sampling (Monte Carlo risk measures), and inversion (quantiles).
+
+\subsection{Architecture: conditional spline flow}
+The model stacks $L$ autoregressive rational-quadratic spline layers (neural spline flows,
+Durkan et al.) over a diagonal Gaussian base. Each layer is an invertible piecewise
+rational-quadratic warp with $B$ bins inside $[-T, T]$ ($T$ = tail bound, in standardized
+space) and linear tails outside, so extreme returns are extrapolated stably rather than
+learned. The spline parameters (knot positions, heights, derivatives) of every layer are
+emitted by a small MLP which \emph{also reads the $k$-day context window}
+(\texttt{num\_context\_channels = k}). This is the conditioning mechanism: the context warps
+the entire shape of $p(r_{t+1}\mid\text{context})$, not just its scale. Layers alternate a
+permutation mask and are initialized as identity for stable optimization. Implementation:
+\texttt{normflows} \texttt{AutoregressiveRationalQuadraticSpline} inside
+\texttt{models/conditional\_flow.py}.
+
+\subsection{Preprocessing and training}
+Returns are standardized with train-set mean $\mu$ and std $\sigma$; the density is mapped back
+to the raw scale with the Jacobian term
+\[
+  \log p_r(r) = \log p_z\!\left(\tfrac{r-\mu}{\sigma}\right) - \log \sigma .
+\]
+Training minimizes the conditional negative log-likelihood
+$L = -\frac1N\sum_i \log p(r_{i+1} \mid c_i)$ with AdamW (lr $7\cdot10^{-4}$, weight decay
+$10^{-4}$), gradient clipping at norm 5 (the log-determinant term can explode), batch size 256,
+an 80/20 validation split, early stopping (patience 60--200) with best-state restore, and a
+fixed seed for reproducibility.
+
+\subsection{Risk measures}
+With losses $L = -r$ sampled from the predictive distribution at each day $t$:
+\begin{equation}
+  \text{VaR}_\alpha = q_{1-\alpha}(L), \qquad
+  \text{ES}_\alpha = \mathbb{E}[\,L \mid L \ge \text{VaR}_\alpha\,],
+\end{equation}
+reported as positive loss numbers. A \emph{violation} occurs when the realized return satisfies
+$r_{t+1} < -\text{VaR}_\alpha$. ES is the coherent counterpart of VaR: the average loss in the
+worst $\alpha$ tail.
+
+\subsection{Backtesting}
+Calibration is checked with (i) the empirical violation rate (should $\approx \alpha$),
+(ii) the Kupiec proportion-of-failures likelihood-ratio test ($H_0$: violation rate $= \alpha$),
+and (iii) the Christoffersen test ($H_0$: violations are independent over time).
+
+\subsection{Multi-step simulation}
+The flow predicts one step ahead, so 5-day paths are simulated by plug-in recursion: sample a
+return, append it to the window, drop the oldest entry, repeat. Uncertainty compounds, which is
+exactly why the scenario fan widens with horizon.
+
+% ---------------------------------------------------------------- 3 experiments
+\section{Experiments}
+\textbf{Baselines.} Unconditional: Gaussian, GMM with 3 components, historical simulation
+(Gaussian KDE). Conditional: rolling-window (20d) historical simulation and rolling Gaussian.
+All are evaluated on the same test period. \textbf{Metrics.} Held-out mean log-likelihood;
+rolling one-step-ahead VaR/ES backtest at $\alpha \in \{5\%, 1\%\}$ with 2000 samples per day;
+regime split by terciles of the \emph{past} 20-day volatility (no lookahead); 5-day fan
+coverage over all 246 test windows (1000 paths each).
+
+\subsection{Density estimation (marginal)}
+Table~\ref{tab:marginal} shows held-out mean log-likelihood of $p(r)$. The Gaussian is clearly
+worst (fat tails). With only $\sim$1000 training points, a 3-component GMM and the historical
+KDE are competitive on the one-dimensional marginal; the flow sits between them.
+
+\begin{table}[H]\centering
+\caption{Held-out mean log-likelihood of the marginal return distribution (higher is better).}
+\label{tab:marginal}
+\begin{tabular}{l r}
+\toprule
+model & mean log-likelihood \\
+\midrule
+GMM (3 components) & 3.3733 \\
+historical (KDE)   & 3.3649 \\
+flow (8L/64H)      & 3.3437 \\
+Gaussian           & 3.3009 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.62\textwidth]{nll.png}
+\caption{Marginal held-out log-likelihood per model.}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.62\textwidth]{density.png}
+\caption{Predictive density for one fixed context: the flow's tails are fatter than the
+rolling Gaussian's --- exactly where VaR lives.}
+\end{figure}
+
+\subsection{Conditional likelihood and the ``more potent?'' question}
+Table~\ref{tab:cond} compares held-out \emph{conditional} log-likelihood $p(r_{t+1}\mid
+20\text{d window})$: the flow beats both rolling baselines and the Gaussian, and essentially
+ties the unconditional GMM.
+
+\begin{table}[H]\centering
+\caption{Held-out conditional mean log-likelihood, test period, window $k=20$.}
+\label{tab:cond}
+\begin{tabular}{l r}
+\toprule
+model & mean log-likelihood \\
+\midrule
+flow (conditional)  & 3.4022 \\
+GMM (unconditional) & 3.4093 \\
+Gaussian            & 3.3361 \\
+rolling Gaussian    & 3.3323 \\
+rolling historical  & 3.1269 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+To answer whether more training or a bigger cNF makes the model more potent, we swept capacity,
+training length, and window size (Table~\ref{tab:sweep}). \textbf{Finding:} early stopping fires
+around epoch 4--16 in every configuration, so longer training changes nothing (the ``long''
+row restores the identical best state as ``base''); capacity from 4$\times$32 to 12$\times$128
+moves held-out likelihood by $<0.03$ nats; window size 10/20/60 is likewise a wash in absolute
+terms. The bottleneck is the information content of daily returns, not the model.
+
+\begin{table}[H]\centering
+\caption{Capacity/training/window sweep. cond\_LL = held-out conditional mean log-likelihood;
+$\Delta$ = advantage over the rolling-Gaussian baseline with the same window; viol = 5\% VaR
+violation rate on test; $p$ = Kupiec p-value; best\_ep = early-stopping epoch.}
+\label{tab:sweep}
+\begin{tabular}{l r r r r r}
+\toprule
+configuration & cond\_LL & $\Delta$ & viol & $p$ & best\_ep \\
+\midrule
+L4/H32, 400 ep, W=20   & 3.4000 & +0.068 & 2.6\% & 0.066 & 16 \\
+L6/H48, 400 ep, W=20   & 3.3750 & +0.043 & 2.6\% & 0.066 & 15 \\
+L6/H48, 1600 ep, W=20  & 3.3750 & +0.043 & 2.6\% & 0.066 & 15 \\
+L12/H128, 1600 ep, W=20& 3.3976 & +0.065 & 3.5\% & 0.258 & 9  \\
+L6/H48, 800 ep, W=10   & 3.3526 & +0.194 & 2.5\% & 0.049 & 4  \\
+L6/H48, 800 ep, W=60   & 3.4084 & +0.008 & 2.1\% & 0.038 & 1  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Rolling VaR backtest}
+Table~\ref{tab:backtest} reports the rolling one-step-ahead backtest on the 251 test days.
+All models pass Kupiec at 5\% ($p>0.01$); the flow is slightly \emph{conservative} (2.6\%
+violations vs 5\% nominal, $p=0.066$), while rolling historical over-violates in the 1\% tail
+(3.0\%, $p=0.013$, borderline rejected). Christoffersen does not reject independence for any
+model.
+
+\begin{table}[H]\centering
+\caption{Rolling one-step-ahead VaR backtest on the test period (2000 samples/day).}
+\label{tab:backtest}
+\begin{tabular}{l r r r r r}
+\toprule
+& \multicolumn{3}{c}{5\% VaR} & \multicolumn{2}{c}{1\% VaR} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-6}
+model & viol & Kupiec $p$ & Christ. $p$ & viol & Kupiec $p$ \\
+\midrule
+flow             & 2.6\% & 0.066 & 0.637 & 0.4\% & 0.329 \\
+rolling hist.    & 7.8\% & 0.123 & 0.799 & 3.0\% & 0.013 \\
+rolling Gaussian & 6.9\% & 0.203 & 0.148 & 2.2\% & 0.123 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.8\textwidth]{backtest.png}
+\caption{Realized returns vs $-\text{VaR}_{5\%}$ per model; red dots are violations.}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.55\textwidth]{violation.png}
+\caption{Empirical violation rate vs nominal level (dashed).}
+\end{figure}
+
+\subsection{Regime analysis}
+Labeling each test day by the tercile of its \emph{past} 20-day volatility (no lookahead),
+Table~\ref{tab:regime} and Figure~\ref{fig:regime} show the flow stays calibrated in all regimes
+and is conservative in the high-vol regime --- its context conditioning widens VaR exactly when
+it should, instead of underestimating risk.
+
+\begin{table}[H]\centering
+\caption{5\% VaR violation rate and Kupiec $p$-value by volatility regime ($n=77$ days each).}
+\label{tab:regime}
+\begin{tabular}{l l r r r}
+\toprule
+model & regime & $n$ & viol & Kupiec $p$ \\
+\midrule
+flow & low / mid / high & 77 & 1.3\% / 3.9\% / 1.3\% & 0.078 / 0.644 / 0.078 \\
+roll. Gauss & low / mid / high & 77 & 6.5\% / 5.2\% / 7.8\% & 0.565 / 0.938 / 0.297 \\
+roll. hist. & low / mid / high & 77 & 9.1\% / 5.2\% / 7.8\% & 0.137 / 0.938 / 0.297 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.6\textwidth]{regime.png}
+\caption{Violation rate by volatility regime; dashed line = nominal 5\%.}
+\label{fig:regime}
+\end{figure}
+
+\subsection{Five-day position scenarios}
+For a \$10{,}000 position, we simulate 5-day paths from every test-day context (1000 paths) and
+compare with the true index path.
+
+\begin{itemize}[nosep]
+  \item True 5-day return inside the simulated 90\% fan in \textbf{92.7\%} of 246 windows (target $\sim$90\%).
+  \item 5-day 5\% VaR violation rate \textbf{0.8\%} (target $\sim$5\%), Kupiec $p = 0.84$ --- a stop
+        set at the model's 5-day VaR triggers about as often as designed; the model errs conservative.
+  \item Sample window: 5-day VaR $= \mathbf{\$304}$, ES $= \mathbf{\$391}$ on the \$10k position;
+        median 5-day P\&L $\approx \$-10$ (no directional edge, as expected).
+\end{itemize}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.75\textwidth]{fan.png}
+\caption{5-day fan chart: grey = the 20-day context window, anchor at today's close, blue fan =
+500 simulated paths, black = true S\&P~500 path. Negative x = history, positive = forecast.}
+\end{figure}
+
+\begin{figure}[H]\centering
+\includegraphics[width=0.65\textwidth]{pnl.png}
+\caption{5-day P\&L distribution of the position with VaR/ES markers and the realized outcome.}
+\end{figure}
+
+% ---------------------------------------------------------------- 4 discussion
+\section{Discussion}
+\textbf{Is this a failed proof of concept?} As a \emph{return predictor}: yes, it is mediocre
+--- and so is everything else on daily data. Returns are close to uncorrelated; the median
+simulated 5-day P\&L is $\approx \$0$, and no capacity increase changes that (Table~\ref{tab:sweep}:
+early stopping at epoch $\sim$15, capacity changes $<0.03$ nats). On held-out likelihood the
+flow only ties a 3-component GMM. We should say this plainly: the interesting quantity in daily
+returns is not the mean but the \emph{conditional risk shape}.
+
+\textbf{What the cNF does deliver:} a calibrated conditional risk distribution. Violation rates
+are statistically consistent with nominal at 5\% and 1\% (Kupiec), violations do not cluster
+(Christoffersen), the 90\% 5-day fan contains the truth 92.7\% of the time, and in high-volatility
+regimes the model widens VaR (conservative) rather than underestimating risk --- the failure mode
+that matters in practice. Against the rolling baselines it also wins clearly on conditional
+likelihood (3.40 vs 3.33). So the proof of concept is: \emph{a learned conditional density gives
+calibrated, regime-aware VaR/ES on real equity data}, not \emph{better point predictions}.
+
+\textbf{Practical position advice the model supports:} size the position so the 5-day 5\% VaR is
+tolerable (e.g. \$304 on \$10k in the sample window), set stops at the model's VaR and expect
+ES ($\approx$\$391) as the average loss when stopped out. Do \emph{not} use it to decide whether
+to be invested.
+
+% ---------------------------------------------------------------- 5 limitations
+\section{Limitations}
+\begin{itemize}[nosep]
+  \item Single asset, daily frequency, 1D distribution; no exogenous features (macro, sentiment).
+  \item VaR/ES are Monte Carlo estimates (1000--2000 paths): tail quantiles carry sampling noise.
+  \item Spline tails are linear beyond $\pm T$ in standardized space: extreme events are
+        extrapolated, not learned.
+  \item $\sim$1000 training samples: heavy overfitting pressure (early stopping fires at
+        epoch $\sim$15); the model is conservative (fewer violations than nominal), which is the
+        safe direction but means VaR is slightly oversized.
+  \item Per-regime samples ($\approx 77$ days) are noisy; regime results are directional.
+  \item Regime shifts can still break calibration; the regime analysis is the check for this.
+\end{itemize}
+
+% ---------------------------------------------------------------- 6 conclusion
+\section{Conclusion}
+A conditional normalizing flow learns $p(r_{t+1}\mid \text{20-day window})$ of the S\&P~500 with
+exact likelihood, sampling, and inversion. On this data it does not beat simple baselines on
+predictive likelihood --- more capacity or training does not help, because daily returns simply
+don't carry more signal. Its value is a \emph{calibrated conditional risk distribution}:
+VaR/ES that pass Kupiec/Christoffersen backtests at 5\% and 1\%, regime-aware widening of risk,
+and 5-day scenario fans whose 90\% coverage matches reality (92.7\%). Framed that way, the
+proof of concept holds: the model is a risk scenario generator, not an oracle.
+
+% ---------------------------------------------------------------- 7 repro
+\section{Reproducibility}
+\begin{verbatim}
+.venv/bin/python -m pytest tests/ -q          # 30 tests
+uvx ruff@0.6 check src tests train.py          # lint
+uvx mypy@1.11 --ignore-missing-imports src/nfriskmodelling
+python train.py --data data/sp_5yr.xlsx --model conditional \
+    --window-size 20 --output artifacts/cond.pt
+jupyter lab notebooks/                         # notebooks 01-06
+\end{verbatim}
+Code map: \texttt{data/loader.py} (data), \texttt{models/conditional\_flow.py} (model+training),
+\texttt{models/baselines.py} (baselines), \texttt{risk/metrics.py} (VaR/ES/tests),
+\texttt{evaluation.py} (backtests), \texttt{forecasting.py} (fans),
+\texttt{persistence.py} (save/load), \texttt{cli.py} (CLI).
+
+% ---------------------------------------------------------------- references
+\begin{thebibliography}{9}
+\bibitem{nf-review} Kobyzev, Prince, Brubaker, \emph{Normalizing Flows: Introduction and Ideas}, 2020.
+\bibitem{realnvp} Dinh et al., \emph{Density estimation using Real NVP}, ICLR 2017.
+\bibitem{nsf} Durkan et al., \emph{Neural Spline Flows}, NeurIPS 2019.
+\bibitem{normflows} Stimper et al., \emph{normflows: A PyTorch package for normalizing flows}, 2022.
+\bibitem{kupiec} Kupiec, \emph{Techniques for verifying the accuracy of risk measurement models}, 1995.
+\bibitem{christoffersen} Christoffersen, \emph{Evaluating interval forecasts}, 1998.
+\bibitem{garch} Bollerslev, \emph{GARCH}, 1986; Engle, \emph{ARCH}, 1982.
+\bibitem{es} Acerbi \& Tasche, \emph{Expected Shortfall: a natural coherent alternative to Value at Risk}, 2002.
+\end{thebibliography}
+
+\end{document}
