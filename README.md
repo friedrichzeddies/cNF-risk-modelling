@@ -51,8 +51,11 @@ Notebooks: `01_data_analysis` → `02_density_estimation` → `03_conditional_fl
 → `04_risk_evaluation` (rolling VaR/ES backtest) → `05_forecast_scenarios`
 (20-day context + 5-day fan charts anchored at the last close vs the true
 index; position P&L, VaR/ES in dollars, stop-loss trigger calibration) →
-`06_regime_analysis` (calibration by volatility regime). A plain-language
-walkthrough of the whole project lives in `docs/STUDY_GUIDE.md`.
+`06_regime_analysis` (calibration by volatility regime).
+
+Documentation: `docs/report.pdf` (compiled from `docs/report.tex` — theory,
+experiments, results, discussion) and `docs/STUDY_GUIDE.md` (plain-language
+walkthrough, glossary, interview Q&A). Figures live in `docs/figures/`.
 
 ## Library usage
 
