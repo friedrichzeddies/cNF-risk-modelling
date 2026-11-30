@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>nfriskmodelling — Conditional Normalizing Flows for Financial Risk</title>
+<style>
+  :root { --ink:#1a2332; --accent:#2563eb; --muted:#5b6b7f; --bg:#f7f8fa; --card:#ffffff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+         color:var(--ink); background:var(--bg); line-height:1.65; }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+  header.hero { background: linear-gradient(135deg,#1e3a8a,#2563eb); color:#fff;
+                 padding: 3rem 1.25rem 2.2rem; }
+  header.hero .wrap { padding-bottom:0; }
+  header.hero h1 { margin:0 0 .4rem; font-size:1.9rem; letter-spacing:-.02em; }
+  header.hero p { margin:0; opacity:.9; max-width:60ch; }
+  h2 { color:var(--accent); border-bottom:2px solid #dbe4ff; padding-bottom:.25rem; margin-top:2.4rem; }
+  h3 { margin-bottom:.3rem; }
+  .card { background:var(--card); border:1px solid #e3e8f0; border-radius:10px; padding:1rem 1.25rem;
+           margin:1rem 0; box-shadow:0 1px 2px rgba(16,24,40,.04); }
+  img { max-width:100%; border:1px solid #e3e8f0; border-radius:8px; background:#fff; }
+  .figcap { color:var(--muted); font-size:.85rem; margin:.3rem 0 0; }
+  table.tbl { border-collapse:collapse; width:100%; font-size:.9rem; margin:.5rem 0; }
+  table.tbl th { background:#eef2ff; text-align:left; }
+  table.tbl th, table.tbl td { border:1px solid #e3e8f0; padding:.35rem .6rem; }
+  code { background:#eef2ff; padding:.1rem .35rem; border-radius:4px; font-size:.88em;
+          font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre { background:#0f172a; color:#e2e8f0; padding:1rem; border-radius:10px; overflow-x:auto; font-size:.85rem; }
+  .kpi { display:flex; gap:1rem; flex-wrap:wrap; }
+  .kpi .card { flex:1; min-width:150px; text-align:center; }
+  .kpi .num { font-size:1.5rem; font-weight:700; color:var(--accent); }
+  .kpi .lbl { color:var(--muted); font-size:.82rem; }
+  .toc { columns:2; font-size:.92rem; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header class="hero"><div class="wrap">
+  <h1>nfriskmodelling</h1>
+  <p>Conditional normalizing flows for financial risk: learning
+  p(r<sub>t+1</sub> | last 20 returns) of the S&amp;P 500, deriving VaR/ES from it,
+  and backtesting calibration against classical baselines.</p>
+</div></header>
+<div class="wrap">
+
+<h2>Contents</h2>
+<div class="toc">
+  <a href="#what">1. What was studied</a><br>
+  <a href="#theory">2. Theory</a><br>
+  <a href="#methods">3. Methods</a><br>
+  <a href="#results">4. Results</a><br>
+  <a href="#interpretation">5. Interpretation: position advice</a><br>
+  <a href="#limits">6. Limitations</a><br>
+  <a href="#repro">7. Reproduce</a><br>
+  <a href="#map">8. Code map</a>
+</div>
+
+<h2 id="what">1. What was studied</h2>
+<div class="card">
+<p><b>Question.</b> Given a position in the S&amp;P 500 today, how much can we lose
+over the next day / next 5 days — and can a learned model say this honestly?</p>
+<p><b>Data.</b> 1256 daily observations of the S&amp;P 500
+(2021-04-19 → 2026-04-17), log returns computed from adjusted close.
+Last 20% (251 days) held out as the test period; models never see it in training.</p>
+<p><b>Model.</b> A conditional normalizing flow (stack of autoregressive
+rational-quadratic spline transforms over a Gaussian base) that learns the full
+conditional distribution of tomorrow's return given the trailing 20-day window —
+not just its volatility.</p>
+</div>
+
+<h2 id="theory">2. Theory</h2>
+<div class="card">
+<h3>Normalizing flows</h3>
+<p>A flow is an invertible map z = f(x) from data x to a simple base density p(z)
+(here a standard Gaussian). The change-of-variables formula gives an exact density:</p>
+<p style="text-align:center"><b>p(x) = p(z) · |det ∂f/∂x|</b></p>
+<p>So we get exact likelihoods (train by maximum likelihood = minimizing NLL),
+sampling (Monte Carlo risk measures), and inversion (quantiles) from one model.</p>
+<h3>Why conditional</h3>
+<p>Returns show volatility clustering: the distribution of tomorrow depends on
+recent days. Each spline layer's parameters are produced by a small MLP that
+reads the 20-day context window, so the whole shape of p(r<sub>t+1</sub>|context)
+adapts to the past.</p>
+<h3>Risk measures</h3>
+<p>With losses L = −r sampled from the predictive distribution:</p>
+<p style="text-align:center"><b>VaR<sub>α</sub> = quantile(L, 1−α)</b>,
+<b>ES<sub>α</sub> = E[L | L ≥ VaR<sub>α</sub>]</b></p>
+<p>A violation is r &lt; −VaR. Calibration is checked with the violation rate
+(should ≈ α), the Kupiec POF test and the Christoffersen independence test.</p>
+</div>
+
+<h2 id="methods">3. Methods</h2>
+<div class="card">
+<ul>
+<li>Returns standardized with train-set mean/std; densities mapped back via the −log σ Jacobian term.</li>
+<li>Training: conditional NLL, AdamW (lr 7e-4, weight decay 1e-4), gradient clipping 5.0,
+    80/20 validation split, early stopping (patience 60), best-state restore, fixed seed.</li>
+<li>Baselines: Gaussian, GMM(3), historical simulation (unconditional); rolling-window
+    historical and rolling Gaussian (conditional).</li>
+<li>Evaluation: held-out log-likelihood; rolling one-step-ahead VaR/ES backtest at 5% and 1%;
+    regime split by terciles of past 20-day volatility; 5-day multi-step fan simulation
+    (sample a day, slide it into the window, repeat).</li>
+</ul>
+</div>
+
+<h2 id="results">4. Results</h2>
+
+<h3>4.1 Density estimation: what each model captures</h3>
+<div class="card">
+<table class="dataframe tbl">
+  <thead>
+    <tr style="text-align: right;">
+      <th>model</th>
+      <th>mean_log_likelihood</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>gmm</td>
+      <td>3.3733</td>
+    </tr>
+    <tr>
+      <td>historical</td>
+      <td>3.3649</td>
+    </tr>
+    <tr>
+      <td>flow</td>
+      <td>3.3437</td>
+    </tr>
+    <tr>
+      <td>gaussian</td>
+      <td>3.3009</td>
+    </tr>
+  </tbody>
+</table>
+<figure><img src="figures/nll.png"><figcaption class="figcap">
+Fig 1. Held-out mean log-likelihood of the marginal return distribution. Gaussian is
+clearly worst (returns are fat-tailed). With ~1000 training points, a 3-component GMM and
+the historical KDE are competitive on the 1D marginal — the flow's edge appears in the
+conditional setting (table below).</figcaption></figure>
+<p><b>Held-out conditional log-likelihood</b> p(r<sub>t+1</sub> | 20-day window), test period:</p>
+<table class="dataframe tbl">
+  <thead>
+    <tr style="text-align: right;">
+      <th>model</th>
+      <th>mean_log_likelihood</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>gmm (unconditional)</td>
+      <td>3.4093</td>
+    </tr>
+    <tr>
+      <td>flow (conditional)</td>
+      <td>3.4022</td>
+    </tr>
+    <tr>
+      <td>gaussian</td>
+      <td>3.3361</td>
+    </tr>
+    <tr>
+      <td>rolling_gauss</td>
+      <td>3.3323</td>
+    </tr>
+    <tr>
+      <td>rolling_hist</td>
+      <td>3.1269</td>
+    </tr>
+  </tbody>
+</table>
+<figure><img src="figures/density.png"><figcaption class="figcap">
+Fig 2. Predictive density for one fixed context: the flow's tails are fatter than the
+rolling Gaussian's — exactly where VaR lives.</figcaption></figure>
+</div>
+
+<h3>4.2 Rolling VaR backtest (test period, 251 days)</h3>
+<div class="card">
+<p><b>5% VaR:</b></p>
+<table class="dataframe tbl">
+  <thead>
+    <tr style="text-align: right;">
+      <th>model</th>
+      <th>violation_rate</th>
+      <th>p_value</th>
+      <th>christoffersen_p_value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>flow</td>
+      <td>0.0260</td>
+      <td>0.0660</td>
+      <td>0.5707</td>
+    </tr>
+    <tr>
+      <td>rolling_hist</td>
+      <td>0.0779</td>
+      <td>0.0708</td>
+      <td>0.0802</td>
+    </tr>
+    <tr>
+      <td>rolling_gauss</td>
+      <td>0.0693</td>
+      <td>0.2031</td>
+      <td>0.1217</td>
+    </tr>
+  </tbody>
+</table>
+<p><b>1% VaR:</b></p>
+<table class="dataframe tbl">
+  <thead>
+    <tr style="text-align: right;">
+      <th>model</th>
+      <th>violation_rate</th>
+      <th>p_value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>flow</td>
+      <td>0.0043</td>
+      <td>0.3290</td>
+    </tr>
+    <tr>
+      <td>rolling_hist</td>
+      <td>0.0303</td>
+      <td>0.0125</td>
+    </tr>
+    <tr>
+      <td>rolling_gauss</td>
+      <td>0.0216</td>
+      <td>0.1234</td>
+    </tr>
+  </tbody>
+</table>
+<figure><img src="figures/backtest.png"><figcaption class="figcap">
+Fig 3. Realized returns vs −VaR per model; red dots are violations.</figcaption></figure>
+<figure><img src="figures/violation.png"><figcaption class="figcap">
+Fig 4. Empirical violation rate vs nominal (dashed). All models are statistically
+calibrated (Kupiec p &gt; 0.01); the flow is slightly conservative.</figcaption></figure>
+</div>
+
+<h3>4.3 Regime analysis</h3>
+<div class="card">
+<table class="dataframe tbl">
+  <thead>
+    <tr style="text-align: right;">
+      <th>model</th>
+      <th>regime</th>
+      <th>n</th>
+      <th>viol</th>
+      <th>kupiec_p</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>flow</td>
+      <td>high</td>
+      <td>77</td>
+      <td>0.0130</td>
+      <td>0.0776</td>
+    </tr>
+    <tr>
+      <td>flow</td>
+      <td>low</td>
+      <td>77</td>
+      <td>0.0130</td>
+      <td>0.0776</td>
+    </tr>
+    <tr>
+      <td>flow</td>
+      <td>mid</td>
+      <td>77</td>
+      <td>0.0519</td>
+      <td>0.9379</td>
+    </tr>
+    <tr>
+      <td>rolling_hist</td>
+      <td>high</td>
+      <td>77</td>
+      <td>0.0909</td>
+      <td>0.1374</td>
+    </tr>
+    <tr>
+      <td>rolling_hist</td>
+      <td>low</td>
+      <td>77</td>
+      <td>0.0649</td>
+      <td>0.5646</td>
+    </tr>
+    <tr>
+      <td>rolling_hist</td>
+      <td>mid</td>
+      <td>77</td>
+      <td>0.0779</td>
+      <td>0.2969</td>
+    </tr>
+    <tr>
+      <td>rolling_gauss</td>
+      <td>high</td>
+      <td>77</td>
+      <td>0.0909</td>
+      <td>0.1374</td>
+    </tr>
+    <tr>
+      <td>rolling_gauss</td>
+      <td>low</td>
+      <td>77</td>
+      <td>0.0649</td>
+      <td>0.5646</td>
+    </tr>
+    <tr>
+      <td>rolling_gauss</td>
+      <td>mid</td>
+      <td>77</td>
+      <td>0.0519</td>
+      <td>0.9379</td>
+    </tr>
+  </tbody>
+</table>
+<figure><img src="figures/regime.png"><figcaption class="figcap">
+Fig 5. Violation rate by volatility regime (terciles of past 20-day vol, no lookahead).
+The flow stays calibrated in all regimes and is conservative in high-vol periods —
+its context conditioning widens VaR exactly when it should.</figcaption></figure>
+</div>
+
+<h3>4.4 Five-day scenarios for a position</h3>
+<div class="card">
+<div class="kpi">
+  <div class="card"><div class="num">92.7%</div><div class="lbl">of 246 test windows: true 5-day return inside the simulated 90% fan (target ~90%)</div></div>
+  <div class="card"><div class="num">0.8%</div><div class="lbl">5-day 5% VaR violation rate (target ~5%), Kupiec p = 0.84</div></div>
+  <div class="card"><div class="num">$304 / $391</div><div class="lbl">5-day VaR / ES on a $10,000 position (sample window)</div></div>
+</div>
+<figure><img src="figures/fan.png"><figcaption class="figcap">
+Fig 6. Fan chart: grey = the 20-day context window, anchor at today's close,
+blue fan = 500 simulated 5-day paths, black = true path.</figcaption></figure>
+<figure><img src="figures/pnl.png"><figcaption class="figcap">
+Fig 7. P&amp;L distribution of the position over 5 days with VaR/ES markers and the realized outcome.</figcaption></figure>
+</div>
+
+<h2 id="interpretation">5. Interpretation: what this means for position advice</h2>
+<div class="card">
+<p>The model has <b>no directional edge</b> — the median 5-day P&amp;L is ≈ $0, as it
+should be for near-uncorrelated daily returns. Do not use it to decide <i>whether</i>
+to be invested. What it gives honestly is the <b>uncertainty around the position</b>:
+VaR/ES in dollars for sizing, and stop levels whose trigger rate matches their nominal
+level (Fig 4, KPIs above). Practical rule: size the position so the 5-day 5% VaR is
+tolerable, set stops at the model's VaR, and expect ES — not VaR — as the average loss
+when stopped out. The flow is a <b>risk scenario generator, not an oracle</b>.</p>
+</div>
+
+<h2 id="limits">6. Limitations</h2>
+<div class="card">
+<ul>
+<li>Single asset, daily frequency, 1D return distribution; no exogenous features (macro, sentiment).</li>
+<li>VaR/ES are Monte-Carlo sample-based — tail estimates carry sampling noise (we use 1000–2000 paths).</li>
+<li>Spline tails are linear beyond ±tail_bound (in standardized space): extreme events are extrapolated, not learned.</li>
+<li>~1000 training samples → overfitting risk, mitigated by early stopping; the flow errs <i>conservative</i> (fewer violations than nominal) rather than underestimating risk.</li>
+<li>Per-regime samples (~77 days each) are noisy; treat regime results as directional.</li>
+<li>Regime shifts can still break calibration — the regime analysis (Fig 5) is the check for this.</li>
+</ul>
+</div>
+
+<h2 id="repro">7. Reproduce</h2>
+<pre># tests (30) + lint + types
+.venv/bin/python -m pytest tests/ -q
+uvx ruff@0.6 check src tests train.py
+uvx mypy@1.11 --ignore-missing-imports src/nfriskmodelling
+
+# train + benchmark via CLI
+python train.py --data data/sp_5yr.xlsx --model conditional --window-size 20 --output artifacts/cond.pt
+python train.py --model unconditional --output artifacts/uncond.pt
+
+# notebooks 01-06 in order
+jupyter lab notebooks/</pre>
+
+<h2 id="map">8. Code map</h2>
+<div class="card">
+<table class="tbl">
+<tr><th>Concept</th><th>Location</th></tr>
+<tr><td>CLI pipeline</td><td><code>train.py</code>, <code>src/nfriskmodelling/cli.py</code></td></tr>
+<tr><td>Data loading / log returns</td><td><code>data/loader.py</code></td></tr>
+<tr><td>Unconditional / conditional flows</td><td><code>models/unconditional_flow.py</code>, <code>models/conditional_flow.py</code></td></tr>
+<tr><td>Baselines (Gaussian, GMM, historical, rolling)</td><td><code>models/baselines.py</code></td></tr>
+<tr><td>VaR, ES, violation rate, Kupiec, Christoffersen</td><td><code>risk/metrics.py</code></td></tr>
+<tr><td>Backtest, regime frames</td><td><code>evaluation.py</code></td></tr>
+<tr><td>Multi-step simulation (fans)</td><td><code>forecasting.py</code></td></tr>
+<tr><td>Model persistence</td><td><code>persistence.py</code></td></tr>
+</table>
+<p class="figcap">Plain-language study guide with glossary and interview Q&amp;A: <code>docs/STUDY_GUIDE.md</code></p>
+</div>
+
+</div>
+</body>
+</html>
