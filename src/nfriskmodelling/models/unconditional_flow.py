@@ -57,11 +57,11 @@ def prepare_returns_tensor(
 
 def build_unconditional_flow(
     *,
-    num_layers: int = 8,
-    hidden_features: int = 64,
-    num_blocks: int = 2,
-    num_bins: int = 8,
-    tail_bound: float = 3.0,
+    num_layers: int = 12,
+    hidden_features: int = 128,
+    num_blocks: int = 3,
+    num_bins: int = 16,
+    tail_bound: float = 4.0,
 ) -> nf.NormalizingFlow:
     """Build a 1D unconditional flow using autoregressive spline transforms."""
     base_dist = nf.distributions.base.DiagGaussian(1)
@@ -87,10 +87,11 @@ def train_unconditional_flow(
     model: nf.NormalizingFlow,
     x_train: torch.Tensor,
     *,
-    epochs: int = 800,
+    epochs: int = 1600,
     batch_size: int = 256,
-    lr: float = 1e-3,
-    weight_decay: float = 0.0,
+    lr: float = 7e-4,
+    weight_decay: float = 1e-5,
+    grad_clip_norm: float = 5.0,
     seed: int = 7,
     device: str | torch.device = "cpu",
     show_progress: bool = True,
@@ -100,7 +101,7 @@ def train_unconditional_flow(
     model = model.to(device)
     x_train = x_train.to(device)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     losses: list[float] = []
 
     epoch_iterator = tqdm(
@@ -121,6 +122,8 @@ def train_unconditional_flow(
             optimizer.zero_grad(set_to_none=True)
             loss = -model.log_prob(batch).mean()
             loss.backward()
+            if grad_clip_norm > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip_norm)
             optimizer.step()
 
             epoch_loss += float(loss.detach().cpu()) * batch.size(0)
@@ -137,15 +140,16 @@ def fit_unconditional_flow(
     returns: Iterable[float],
     *,
     standardize: bool = True,
-    num_layers: int = 8,
-    hidden_features: int = 64,
-    num_blocks: int = 2,
-    num_bins: int = 8,
-    tail_bound: float = 3.0,
-    epochs: int = 800,
+    num_layers: int = 12,
+    hidden_features: int = 128,
+    num_blocks: int = 3,
+    num_bins: int = 16,
+    tail_bound: float = 4.0,
+    epochs: int = 1600,
     batch_size: int = 256,
-    lr: float = 1e-3,
-    weight_decay: float = 0.0,
+    lr: float = 7e-4,
+    weight_decay: float = 1e-5,
+    grad_clip_norm: float = 5.0,
     seed: int = 7,
     device: str | torch.device = "cpu",
     show_progress: bool = True,
@@ -166,11 +170,14 @@ def fit_unconditional_flow(
         batch_size=batch_size,
         lr=lr,
         weight_decay=weight_decay,
+        grad_clip_norm=grad_clip_norm,
         seed=seed,
         device=device,
         show_progress=show_progress,
     )
-    return UnconditionalFlowArtifacts(model=model, mean=mean, std=std, training_losses=losses)
+    return UnconditionalFlowArtifacts(
+        model=model, mean=mean, std=std, training_losses=losses
+    )
 
 
 @torch.no_grad()
