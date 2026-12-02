@@ -324,6 +324,17 @@ tolerable (e.g. \$304 on \$10k in the sample window), set stops at the model's V
 ES ($\approx$\$391) as the average loss when stopped out. Do \emph{not} use it to decide whether
 to be invested.
 
+\textbf{Feature-engineering check: spectral (Fourier) context.} A natural idea is to feed the
+flow frequency features of the context window --- low-lag power (trend), high-lag power (chop),
+and their ratio. We tested it: augmenting the 20-day window with 3 spectral features moved
+held-out conditional LL from 3.397 to 3.423 (+0.025 nats) and the 5\% violation rate from 3.9\%
+to 3.5\% (Kupiec $p=0.26$). A small, likely noise-level gain. The reason is structural: the DFT
+of the window is a \emph{linear reparameterization} of the raw window, and the context MLP can
+already learn any linear functional of it --- the Fourier coefficients add inductive bias, not
+new information. Where spectral relations become genuinely informative is with \emph{more data}:
+longer histories, multiple assets (cross-spectra), or intraday frequencies where cycles are
+real. On 5 years of daily prices for one index, we keep the raw window.
+
 % ---------------------------------------------------------------- 5 limitations
 \section{Limitations}
 \begin{itemize}[nosep]
