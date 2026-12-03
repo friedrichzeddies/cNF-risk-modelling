@@ -1,7 +1,6 @@
 # Study Guide: Conditional Normalizing Flows for Financial Risk
 
-A plain-language + technical walkthrough of this project, written so you can
-explain it to anyone — from a curious friend to an interviewer.
+A plain-language + technical walkthrough of this project, to study the concepts and understand the results.
 
 ---
 
@@ -74,7 +73,7 @@ reality violates 5% of the time, it's **calibrated**. Two statistical tests
 
 ---
 
-## Part 3 — The technical deep dive (interview level)
+## Part 3 — The technical deep dive
 
 ### 3.1 Problem formulation
 
@@ -178,7 +177,7 @@ the 1% tail.
 
 ---
 
-## Part 4 — Interview Q&A (short answers)
+## Part 4 — FAQ (short answers)
 
 **Why flows instead of a GMM?**
 Exact likelihood + unlimited shape flexibility + sampling/inversion in one
